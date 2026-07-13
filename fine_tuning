@@ -1,0 +1,93 @@
+import torch
+from transformers import ( AutoTokenizer,AutoModelForCausalLM,
+    Trainer,TrainingArguments,DataCollatorForLanguageModeling
+)
+from peft import LoraConfig,get_peft_model
+import pandas as pd
+from datasets import load_dataset
+
+model_name = "TinyLlama/TinyLlama-1.1B-Chat-v1.0"
+
+
+model = AutoModelForCausalLM.from_pretrained(
+    model_name
+)
+!pip uninstall -y torchao
+!pip install torchao==0.16.0
+base = [
+    ("Buying", "What is mortgage pre-approval?", "A lender's preliminary assessment of a buyer's borrowing capacity."),
+    ("Buying", "What is earnest money?", "A deposit showing a buyer's serious intent to purchase."),
+    ("Buying", "What is a home inspection?", "A professional evaluation of a property's condition."),
+    ("Selling", "What is home staging?", "Preparing a property to make it more attractive to buyers."),
+    ("Selling", "What is a listing agreement?", "A contract authorizing an agent to market a property."),
+    ("Finance", "What is a fixed-rate mortgage?", "A loan with an interest rate that remains constant."),
+    ("Finance", "What is PMI?", "Private mortgage insurance, often required with a small down payment."),
+    ("Investing", "What is a cap rate?", "Net operating income divided by the property's value."),
+    ("Investing", "What is cash flow?", "Income remaining after all property expenses are paid."),
+    ("General", "Why perform due diligence?", "To verify facts and assess risks before a transaction.")
+]
+
+rows = []
+for i in range(100):
+    category, q, a = base[i % len(base)]
+    rows.append({
+        "No": i + 1,
+        "Category": category,
+        "Question": f"{q} #{i + 1}",
+        "Answer": a
+    })
+
+df = pd.DataFrame(rows)
+df.to_json("train_data.json", orient = "records", indent = 4)
+dataset = load_dataset("json", data_files = "train_data.json")
+print(dataset)
+def formatting(data):
+  return {"text": f"Question: {data['Question']} Answer: {data['Answer']}"}
+dataset = dataset['train'].map(formatting)
+print(dataset)
+tokenizer = AutoTokenizer.from_pretrained(model_name)
+tokenizer.pad_token = tokenizer.eos_token
+def tokenize(prompt):
+  result = tokenizer(prompt['text'], padding = 'max_length', truncation = True, max_length = 128)
+  result['labels'] = result['input_ids'].copy()
+  return result
+dataset = dataset.map(tokenize)
+print(dataset)
+config = LoraConfig(
+    r = 8,
+    lora_alpha = 16,
+    target_modules = ["q_proj", "v_proj"],
+    bias = "none",
+    task_type = "CAUSAL_LM"
+)
+model = get_peft_model(model, config)
+print(model.print_trainable_parameters())
+data_collator = DataCollatorForLanguageModeling(tokenizer, mlm = False)
+training_args = TrainingArguments(
+    output_dir = "./outputs",
+    num_train_epochs = 5,
+    per_device_train_batch_size = 1,
+    learning_rate = 2e-4,
+    logging_steps = 1,
+    save_strategy = "steps",
+    fp16 = True
+)
+trainer = Trainer(
+    model = model,
+    args = training_args,
+    train_dataset = dataset,
+    data_collator = data_collator
+)
+trainer.train()
+trainer.train()
+model.save_pretrained("tinyllama-adapter")
+tokenizer.save_pretrained("tinyllama_adapter")
+device = next(model.parameters()).device
+prompt = """
+Question :
+What is earnest money?
+Answer :
+"""
+inputs = tokenizer(prompt, return_tensors = "pt")
+outputs = model.generate(**inputs, max_new_tokens = 100)
+print(tokenizer.decode(output[0], skip_special_tokens = True))
